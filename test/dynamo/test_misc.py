@@ -19,6 +19,7 @@ import operator
 import os
 import pickle
 import random
+import re
 import sys
 import tempfile
 import threading
@@ -5470,6 +5471,256 @@ utils_device.CURRENT_DEVICE == None""".split("\n"):
         res22 = opt_f2(a, b)
         self.assertTrue(same(res11, res12))
         self.assertTrue(same(res21, res22))
+
+    def test_replay_side_effects_config(self):
+        # Test that replay_side_effects config controls mutation replay
+        def fn(x, lst):
+            lst.append(x + 1)
+            return x * 2
+
+        x = torch.tensor([5.0])
+
+        # Test with replay enabled (default)
+        lst_with_replay = []
+        opt_fn_with_replay = torch.compile(fn, backend="eager")
+        result1 = opt_fn_with_replay(x, lst_with_replay)
+        self.assertEqual(len(lst_with_replay), 1)  # Mutation should be replayed
+        self.assertTrue(same(result1, x * 2))
+
+        torch._dynamo.reset()
+
+        # Test with replay disabled
+        lst_without_replay = []
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            opt_fn_without_replay = torch.compile(fn, backend="eager")
+            result2 = opt_fn_without_replay(x, lst_without_replay)
+            self.assertEqual(
+                len(lst_without_replay), 0
+            )  # Mutation should NOT be replayed
+            self.assertTrue(same(result2, x * 2))
+
+        torch._dynamo.reset()
+        lst_without_replay = []
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="error"
+        ):
+            opt_fn_without_replay = torch.compile(fn, backend="eager")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                re.escape(
+                    "While compiling, we found certain side effects happened in the model.forward. Here are the list of potential sources you can double check: [\"L['lst']\"]"
+                ),
+            ):
+                _ = opt_fn_without_replay(x, lst_without_replay)
+
+    def test_replay_inside_local_mutation(self):
+        def fn(x):
+            lst = []
+            cos = x.cos()
+            lst.append(cos + 1)
+            return lst
+
+        # This mutation should still exist
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            inp = torch.randn(4, 4)
+            res = torch.compile(fn, fullgraph=True)(inp)
+            self.assertTrue(len(res) == 1)
+
+    def test_nested_local_mutation(self):
+        def fn(x):
+            lst = []
+            d = {}
+            d["result"] = x.cos()
+            lst.append(d)
+            return lst, d
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            inp = torch.randn(4, 4)
+            lst, d = torch.compile(fn, fullgraph=True)(inp)
+            # Both local mutations should exist
+            self.assertEqual(len(lst), 1)
+            self.assertIn("result", d)
+            self.assertEqual(lst[0], d)  # Same dict reference
+            same(d["result"], inp.cos())
+
+    def test_local_mutation_with_conditional(self):
+        """Test side effects in conditional branches"""
+
+        def fn(x, flag):
+            lst = []
+            if flag:
+                lst.append(x.cos())
+            else:
+                lst.append(x.sin())
+            return lst
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            inp = torch.randn(4, 4)
+            # Test true branch
+            lst_true = torch.compile(fn, fullgraph=True)(inp, True)
+            self.assertEqual(len(lst_true), 1)
+            same(lst_true[0], inp.cos())
+
+            # Test false branch
+            lst_false = torch.compile(fn, fullgraph=True)(inp, False)
+            self.assertEqual(len(lst_false), 1)
+            same(lst_false[0], inp.sin())
+
+    def test_multiple_mutations_same_local_object(self):
+        """Test multiple mutations to the same local object"""
+
+        def fn(x):
+            lst = []
+            lst.append(x.cos())
+            lst.append(x.sin())
+            lst.extend([x.tan()])
+            return lst
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            inp = torch.randn(4, 4)
+            lst = torch.compile(fn, fullgraph=True)(inp)
+            # All mutations should exist
+            self.assertEqual(len(lst), 3)
+            same(lst[0], inp.cos())
+            same(lst[1], inp.sin())
+            same(lst[2], inp.tan())
+
+    def test_local_vs_external_mutation_mix(self):
+        def fn(x, external_lst):
+            local_lst = []
+            local_lst.append(x.cos())  # Should exist
+            external_lst.append(x.sin())  # Should NOT exist with policy=2
+            return local_lst, external_lst
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            inp = torch.randn(4, 4)
+            external_lst = []
+            local_lst, returned_external = torch.compile(fn, fullgraph=True)(
+                inp, external_lst
+            )
+
+            # Local mutation should exist
+            self.assertEqual(len(local_lst), 1)
+            same(local_lst[0], inp.cos())
+
+            # External mutation should NOT be replayed
+            self.assertEqual(len(external_lst), 0)
+            # But the returned reference should be the same
+            self.assertIs(returned_external, external_lst)
+
+    def test_local_mutation_with_inplace_ops(self):
+        """Test local mutations with in-place tensor operations"""
+
+        def fn(x):
+            lst = []
+            y = x.clone()
+            y.add_(1)  # In-place operation
+            lst.append(y)
+            return lst
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            inp = torch.randn(4, 4)
+            lst = torch.compile(fn, fullgraph=True)(inp)
+            self.assertEqual(len(lst), 1)
+            same(lst[0], inp + 1)
+
+    def test_local_mutation_with_loop(self):
+        """Test local mutations inside a loop"""
+
+        def fn(x):
+            lst = []
+            for i in range(3):
+                lst.append(x + i)
+            return lst
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="warn"
+        ):
+            inp = torch.randn(4, 4)
+            lst = torch.compile(fn, fullgraph=True)(inp)
+            self.assertEqual(len(lst), 3)
+            for i in range(3):
+                same(lst[i], inp + i)
+
+    def test_replay_side_effects_model_attr(self):
+        class Bar(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.const = 4
+
+            def forward(self, x):
+                return x.cos()
+
+        class Foo(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.const = 4
+                self.tensor = None
+                self.bar = Bar()
+
+            def forward(self, x):
+                self.const = 5
+                self.tensor = x.sin()
+                res = self.bar(x)
+                return x.cos() + res.sum() + self.tensor
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="error"
+        ):
+            foo = Foo()
+            with self.assertRaisesRegex(
+                RuntimeError,
+                re.escape(
+                    "While compiling, we found certain side effects happened in the model.forward. Here are the list of potential sources you can double check: [\"L['self']\"]"
+                ),
+            ):
+                torch.compile(foo, fullgraph=True)(torch.randn(4, 4))
+
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="silent"
+        ):
+            foo_v2_compile = Foo()
+            foo_v2_eager = Foo()
+            inp = torch.randn(4, 4)
+            res = torch.compile(foo_v2_compile, fullgraph=True)(inp)
+            self.assertEqual(foo_v2_compile.tensor, None)
+            self.assertEqual(foo_v2_compile.const, 4)
+            self.assertEqual(foo_v2_compile.bar.const, 4)
+            same(res, foo_v2_eager(inp))
+
+    def test_replay_side_effects_input_mut(self):
+        class Foo(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.const = 4
+                self.tensor = None
+
+            def forward(self, x):
+                x.add_(5)
+                return x.cos()
+
+        # This is ok because we actually capture the graph which
+        # has mutation. In export, we never retrace the actual
+        # gm so we won't see any mutation applied to inputs
+        with torch._dynamo.config.patch(
+            replay_side_effects=False, side_effect_replay_policy="error"
+        ):
+            foo = Foo()
+            torch.compile(foo, fullgraph=True)(torch.randn(4, 4))
 
     def test_list_append_return_none(self):
         def fn(x):
